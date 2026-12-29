@@ -1,6 +1,6 @@
 use crate::palette::to_oklab;
 use image::{Rgba, RgbaImage};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // Oklab distances are tiny (black to white = 1.0), so scale them to look like the old
 // 0-442 RGB units. That way the Merge Tol spinner still feels familiar.
@@ -95,7 +95,8 @@ fn find_phase(p: &[f32], len: u32, s: f32) -> f32 {
     best
 }
 
-//Greedy windowed walk: place each cut at the strongest edge near pos + s, never revisiting a position
+
+// Greedy windowed walk: place each cut at the strongest edge near pos + s, never revisiting a position
 fn find_cuts(p: &[f32], len: u32, s: f32) -> Vec<u32> {
     if len == 0 || s < 1.0 {
         return vec![0, len];
@@ -199,12 +200,16 @@ pub fn cuts(src: &RgbaImage, block: f32) -> (Vec<u32>, Vec<u32>) {
     (xs, ys)
 }
 
-// Shrink each block x block cell into ONE pixel.
-// Colors are bucketed (to ignore AI noise); the biggest bucket wins,
-// and we average the real colors inside it.
-// One output pixel per cell; cells follow the detected borders.
+// One output pixel per cell, with cells following the detected borders.
+// Colors are bucketed to ignore AI noise; the biggest bucket wins and we
+// average the real colors inside it.
 pub fn downscale(src: &RgbaImage, block: f32) -> RgbaImage {
     let (xs, ys) = cuts(src, block);
+    downscale_with(src, &xs, &ys)
+}
+
+// Same as downscale, but with the cell borders given instead of detected.
+pub fn downscale_with(src: &RgbaImage, xs: &[u32], ys: &[u32]) -> RgbaImage {
     let (w, h) = ((xs.len() - 1).max(1) as u32, (ys.len() - 1).max(1) as u32);
     let mut out = RgbaImage::new(w, h);
     for gy in 0..h as usize {
@@ -328,8 +333,60 @@ pub fn content_bounds(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
     }
 }
 
+const CLEAN_MAX_COLORS: usize = 1024; // AI noise makes thousands; real pixel art stays well under this
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+// GCD of the lengths of same-colored opaque runs, rows and columns together.
+// Runs touching the image edge are skipped (a crop may have cut them short).
+// A clean upscale gives its scale factor; true pixels give 1.
+fn run_gcd(img: &RgbaImage) -> u32 {
+    let (w, h) = img.dimensions();
+    let mut g = 0;
+    for (n, m, flip) in [(w, h, false), (h, w, true)] {
+        for j in 0..m {
+            let at = |i: u32| if flip { img.get_pixel(j, i) } else { img.get_pixel(i, j) };
+            let mut i = 0;
+            while i < n {
+                let p = at(i);
+                if p[3] == 0 {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i + 1 < n && at(i + 1)[3] > 0 && at(i + 1).0[..3] == p.0[..3] {
+                    i += 1;
+                }
+                if start > 0 && i < n - 1 {
+                    g = gcd(g, i - start + 1);
+                }
+                i += 1;
+            }
+        }
+    }
+    g
+}
+
+// True if the image is already true pixels: exact colors (no AI noise) and
+// run lengths that no bigger block size explains, so the right block is 1.
+pub fn is_pixel_perfect(img: &RgbaImage) -> bool {
+    let mut colors = HashSet::new();
+    for p in img.pixels().filter(|p| p[3] > 0) {
+        colors.insert([p[0], p[1], p[2]]);
+        if colors.len() > CLEAN_MAX_COLORS {
+            return false;
+        }
+    }
+    !colors.is_empty() && run_gcd(img) == 1
+}
+
 // Estimate the fake-pixel size from the periodic spacing of edge spikes.
 pub fn detect_size(img: &RgbaImage) -> Option<f32> {
+    if is_pixel_perfect(img) {
+        return Some(1.0);
+    }
     const MIN_D: usize = 3;
     const MAX_D: usize = 64;
     // scale each profile to 0..1 and remove its mean
@@ -372,8 +429,8 @@ pub fn detect_size(img: &RgbaImage) -> Option<f32> {
     None
 }
 
-// Merge colors within `tol` (RGB distance) of a more common color.
-pub fn reduce_colors(src: &RgbaImage, tol: f32) -> RgbaImage {
+// Distinct opaque colors, most common first (ties broken by color value).
+fn colors_by_count(src: &RgbaImage) -> Vec<[u8; 3]> {
     let mut counts: HashMap<[u8; 3], u32> = HashMap::new();
     for p in src.pixels() {
         if p[3] > 0 {
@@ -381,12 +438,18 @@ pub fn reduce_colors(src: &RgbaImage, tol: f32) -> RgbaImage {
         }
     }
     let mut colors: Vec<([u8; 3], u32)> = counts.into_iter().collect();
-    colors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))); // most common first
+    colors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    colors.into_iter().map(|(c, _)| c).collect()
+}
+
+// Merge colors within `tol` (Oklab distance, scaled to 0-442) of a more common color.
+pub fn reduce_colors(src: &RgbaImage, tol: f32) -> RgbaImage {
+    let colors = colors_by_count(src);
 
     // each kept color stores its Oklab value so we only convert it once
     let mut palette: Vec<([u8; 3], [f32; 3])> = Vec::new();
     let mut map: HashMap<[u8; 3], [u8; 3]> = HashMap::new();
-    for (c, _) in &colors {
+    for c in &colors {
         let lab = to_oklab(*c);
         let near = palette
             .iter()
@@ -415,18 +478,11 @@ pub fn reduce_colors(src: &RgbaImage, tol: f32) -> RgbaImage {
     out
 }
 
-// How many colors would remain at this tolerance (same logic as reduce_colors, no image built).
+// How many colors would remain at this tolerance (same walk as reduce_colors, no image built).
 pub fn predict_colors(src: &RgbaImage, tol: f32) -> usize {
-    let mut counts: HashMap<[u8; 3], u32> = HashMap::new();
-    for p in src.pixels() {
-        if p[3] > 0 {
-            *counts.entry([p[0], p[1], p[2]]).or_insert(0) += 1;
-        }
-    }
-    let mut colors: Vec<([u8; 3], u32)> = counts.into_iter().collect();
-    colors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let colors = colors_by_count(src);
     let mut palette: Vec<[f32; 3]> = Vec::new();
-    for (c, _) in &colors {
+    for c in &colors {
         let lab = to_oklab(*c);
         if !palette.iter().any(|q| lab_dist(&lab, q) <= tol) {
             palette.push(lab);

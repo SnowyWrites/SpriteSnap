@@ -64,20 +64,14 @@ impl View {
         )
     }
 
-    pub fn refresh(&mut self) {
+    // Draw the preview only. Cheap enough to call on every mouse move.
+    pub fn redraw(&mut self) {
         let src = self.source.borrow();
         let res = self.result.borrow();
         let crop = self.crop.borrow();
-        let grid_on = self.grid.is_checked();
         let block = (self.block.value() as f32).max(1.0);
         let vp = self.vp.get();
-        let hover = if self.tool.get() != 0 && res.is_some() {
-            self.hover.get()
-        } else {
-            None
-        };
-
-        let grid: Option<Lines> = if !grid_on {
+        let grid: Option<Lines> = if !self.grid.is_checked() {
             None
         } else {
             match (&*res, &*src) {
@@ -86,72 +80,74 @@ impl View {
                 _ => None,
             }
         };
+        let Some(img) = res.as_ref().or(src.as_ref()) else {
+            self.frame.set_image(None::<RgbImage>);
+            self.frame.redraw();
+            return;
+        };
+        if crop.active {
+            show(&mut self.frame, img, grid.as_ref(), Some(crop.rect), vp, None);
+        } else {
+            let hover = if self.tool.get() != 0 && res.is_some() {
+                self.hover.get()
+            } else {
+                None
+            };
+            show(&mut self.frame, img, grid.as_ref(), None, vp, hover);
+        }
+    }
+
+    // Redraw the preview and update the readouts (info bar, merge prediction).
+    pub fn refresh(&mut self) {
+        self.redraw();
+        let src = self.source.borrow();
+        let res = self.result.borrow();
+        let crop = self.crop.borrow();
+        let block = (self.block.value() as f32).max(1.0);
 
         if crop.active {
-            let target = match (&*res, &*src) {
-                (Some(r), _) => Some(r),
-                (None, Some(s)) => Some(s),
-                _ => None,
-            };
-            if let Some(img) = target {
-                show(
-                    &mut self.frame,
-                    img,
-                    grid.as_ref(),
-                    Some(crop.rect),
-                    vp,
-                    None,
-                );
+            if let Some(img) = res.as_ref().or(src.as_ref()) {
                 let (x0, y0, x1, y1) = crop.rect;
                 self.info.set_label(&format!(
                     "Crop: {}x{} at ({}, {})  |  {}: {}x{}",
-                    (x1 - x0).round(),
-                    (y1 - y0).round(),
-                    x0.round(),
-                    y0.round(),
-                    if res.is_some() { "Sprite" } else { "Image" },
-                    img.width(),
-                    img.height()
+                                             x1.round() - x0.round(),
+                                             y1.round() - y0.round(),
+                                             x0.round(),
+                                             y0.round(),
+                                             if res.is_some() { "Sprite" } else { "Image" },
+                                                 img.width(),
+                                             img.height()
                 ));
                 self.info.redraw();
                 return;
             }
         }
 
-        match (&*res, &*src) {
-            (Some(r), _) => show(&mut self.frame, r, grid.as_ref(), None, vp, hover),
-            (None, Some(s)) => show(&mut self.frame, s, grid.as_ref(), None, vp, hover),
-            _ => {
-                self.frame.set_image(None::<RgbImage>);
-                self.frame.redraw();
-            }
-        }
-
         let text = match (&*res, &*src) {
             (Some(r), Some(s)) => {
                 let n = r
-                    .pixels()
-                    .filter(|p| p[3] > 0)
-                    .map(|p| [p[0], p[1], p[2]])
-                    .collect::<HashSet<_>>()
-                    .len();
+                .pixels()
+                .filter(|p| p[3] > 0)
+                .map(|p| [p[0], p[1], p[2]])
+                .collect::<HashSet<_>>()
+                .len();
                 format!(
                     "Sprite: {}x{}  |  {} colors  |  Source: {}x{} (block {:.1})",
-                    r.width(),
-                    r.height(),
-                    n,
-                    s.width(),
-                    s.height(),
-                    self.snap_block.get()
+                        r.width(),
+                        r.height(),
+                        n,
+                        s.width(),
+                        s.height(),
+                        self.snap_block.get()
                 )
             }
             (None, Some(s)) => format!(
                 "Image: {}x{}  |  Grid at block {:.1}: {}x{} cells",
                 s.width(),
-                s.height(),
-                block,
-                (s.width() as f32 / block) as u32,
-                (s.height() as f32 / block) as u32
+                                       s.height(),
+                                       block,
+                                       (s.width() as f32 / block) as u32,
+                                       (s.height() as f32 / block) as u32
             ),
             _ => String::from("No image loaded"),
         };
@@ -159,7 +155,7 @@ impl View {
             Some(r) => self.predict.set_label(&format!(
                 "Merge {:.0} → {} colors",
                 self.merge.value(),
-                predict_colors(r, self.merge.value() as f32)
+                                                       predict_colors(r, self.merge.value() as f32)
             )),
             None => self.predict.set_label(""),
         }
@@ -191,8 +187,8 @@ pub fn xform(iw: u32, ih: u32, v: Zoom) -> (f32, f32, f32) {
     (scale, ox, oy)
 }
 
-// Scale an image to fit the preview area using nearest-neighbor (keeps pixels crisp).
-// cell = Some(size in image pixels) draws grid lines every `size` pixels.
+// Draw an image into the preview with nearest-neighbor scaling (keeps pixels crisp).
+// grid = line positions in image pixels, crop = box to highlight, cursor = brush pixel outline.
 pub fn show(
     frame: &mut Frame,
     img: &RgbaImage,
@@ -206,26 +202,39 @@ pub fn show(
     let (w, h) = (PREVIEW_W as i32, PREVIEW_H as i32);
     let mut canvas = RgbaImage::from_pixel(PREVIEW_W, PREVIEW_H, image::Rgba([70, 70, 90, 255]));
 
-    // for each canvas pixel, look up the image pixel under it (dimming outside the crop box)
-    for py in 0..h {
-        let fy = (py as f32 - oy) / scale;
-        if fy < 0.0 || fy >= ih as f32 {
-            continue;
-        }
-        for px in 0..w {
-            let fx = (px as f32 - ox) / scale;
-            if fx < 0.0 || fx >= iw as f32 {
-                continue;
-            }
-            let mut p = *img.get_pixel(fx as u32, fy as u32);
-            if let Some((x0, y0, x1, y1)) = crop {
-                if fx < x0 || fx >= x1 || fy < y0 || fy >= y1 {
-                    for i in 0..3 {
-                        p[i] = (p[i] as f32 * 0.4) as u8;
-                    }
+    // For each canvas column and row: the image pixel under it (None = off the image)
+    // and whether it's inside the crop box (outside gets dimmed). Worked out once per
+    // column/row instead of once per pixel.
+    let (cx0, cy0, cx1, cy1) = crop.unwrap_or((f32::MIN, f32::MIN, f32::MAX, f32::MAX));
+    let axis = |len: i32, off: f32, size: u32, lo: f32, hi: f32| -> Vec<Option<(usize, bool)>> {
+        (0..len)
+        .map(|c| {
+            let f = (c as f32 - off) / scale;
+            (f >= 0.0 && f < size as f32).then(|| (f as usize, f >= lo && f < hi))
+        })
+        .collect()
+    };
+    let cols = axis(w, ox, iw, cx0, cx1);
+    let rows = axis(h, oy, ih, cy0, cy1);
+
+    let raw = img.as_raw();
+    let stride = PREVIEW_W as usize * 4;
+    let buf: &mut [u8] = &mut canvas;
+    for (py, row) in rows.iter().enumerate() {
+        let Some((iy, in_y)) = *row else { continue };
+        let line = &mut buf[py * stride..(py + 1) * stride];
+        for (px, col) in cols.iter().enumerate() {
+            let Some((ix, in_x)) = *col else { continue };
+            let s = (iy * iw as usize + ix) * 4;
+            let (p, d) = (&raw[s..s + 4], px * 4);
+            if in_x && in_y {
+                line[d..d + 4].copy_from_slice(p);
+            } else {
+                for k in 0..3 {
+                    line[d + k] = (p[k] as u16 * 2 / 5) as u8; // dim to 40%
                 }
+                line[d + 3] = p[3];
             }
-            canvas.put_pixel(px as u32, py as u32, p);
         }
     }
 

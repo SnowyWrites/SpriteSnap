@@ -27,6 +27,7 @@ use std::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const SWATCH_CELL: i32 = 19;
 
 // Draw a straight line of pixels from a to b (Bresenham), so fast drags leave no gaps.
 fn paint_line(img: &mut RgbaImage, a: (i32, i32), b: (i32, i32), px: image::Rgba<u8>) {
@@ -87,10 +88,64 @@ fn add_palette(list: &Rc<RefCell<Vec<Palette>>>, choice: &mut Choice, p: Palette
         return;
     }
     save_palette(&p);
-    choice.add_choice(&p.name.replace('/', "-"));
+    choice.add_choice(&clean_name(&p.name));
     let mut l = list.borrow_mut();
     l.push(p);
     choice.set_value(l.len() as i32 - 1);
+}
+
+// Palette index under the mouse on the swatch strip, if there is one.
+fn swatch_index(f: &Frame, scroll: i32, len: usize) -> Option<usize> {
+    let per_row = (f.w() / SWATCH_CELL).max(1);
+    let cx = (app::event_x() - f.x()) / SWATCH_CELL;
+    let cy = (app::event_y() - f.y()) / SWATCH_CELL;
+    let i = ((cy + scroll) * per_row + cx) as usize;
+    (cx < per_row && i < len).then_some(i)
+}
+
+// Toggle a paint tool (1 = brush, 2 = eraser). Clicking the active tool turns it off.
+fn pick_tool(
+    which: u8,
+    tool: &Cell<u8>,
+    brush_btn: &mut Button,
+    erase_btn: &mut Button,
+    pick: &Cell<bool>,
+    pick_btn: &mut Button,
+    view: &mut View,
+) {
+    let on = tool.get() != which;
+    tool.set(if on { which } else { 0 });
+    brush_btn.set_label(if on && which == 1 { "[Brush]" } else { "Brush" });
+    erase_btn.set_label(if on && which == 2 { "[Erase]" } else { "Erase" });
+    pick.set(false);
+    pick_btn.set_label("Pick");
+    view.hover.set(None);
+    view.refresh();
+}
+
+// The cell borders behind the current sprite: the ones saved at Snap if they still fit,
+// else 1:1 if the sprite is the same size as the source (an opened pixel-perfect image),
+// else re-detected from the source.
+fn grid_for(
+    src: &RgbaImage,
+    sprite: &RgbaImage,
+    recipe: &[Step],
+    block: f32,
+) -> (Vec<u32>, Vec<u32>) {
+    let (w, h) = src.dimensions();
+    let saved = saved_grid(recipe).filter(|(xs, ys)| {
+        xs.last() == Some(&w)
+        && ys.last() == Some(&h)
+        && xs.len() - 1 == sprite.width() as usize
+        && ys.len() - 1 == sprite.height() as usize
+    });
+    if let Some(g) = saved {
+        return g;
+    }
+    if sprite.dimensions() == (w, h) {
+        return ((0..=w).collect(), (0..=h).collect());
+    }
+    cuts(src, block)
 }
 
 // Returns true if it's OK to continue. Warns first if brush touch-ups would be lost.
@@ -119,7 +174,9 @@ fn main() {
     if let Ok(icon_img) = image::load_from_memory(include_bytes!("assets/icon.png")) {
         let rgba = icon_img.to_rgba8();
         let (w, h) = (rgba.width() as i32, rgba.height() as i32);
-        if let Ok(fltk_icon) = fltk::image::RgbImage::new(rgba.as_raw(), w, h, fltk::enums::ColorDepth::Rgba8,) {
+        if let Ok(fltk_icon) =
+            fltk::image::RgbImage::new(rgba.as_raw(), w, h, fltk::enums::ColorDepth::Rgba8)
+        {
             win.set_icon(Some(fltk_icon));
         }
     }
@@ -246,7 +303,8 @@ fn main() {
     scale_spinner.set_tooltip("Upscale factor for Save (nearest-neighbor)");
 
     swatch_title.set_label_font(fltk::enums::Font::HelveticaBold);
-    // swatch strip: shows the selected palette's colors (10px squares, 14 per row)
+
+    // swatch strip: shows the selected palette's colors (19px squares, scrollable)
     let swatch = Frame::new(905, 210, 95, 250, "");
     {
         let (palettes, pal_choice, scroll) = (palettes.clone(), pal_choice.clone(), scroll.clone());
@@ -254,7 +312,7 @@ fn main() {
         swatch.draw(move |f| {
             draw::draw_rect_fill(f.x(), f.y(), f.w(), f.h(), Color::from_rgb(70, 70, 90));
             if let Some(p) = palettes.borrow().get(pal_choice.value().max(0) as usize) {
-                let (cell, grid_h) = (19, f.h() - 18);
+                let (cell, grid_h) = (SWATCH_CELL, f.h() - 18);
                 let per_row = (f.w() / cell).max(1);
                 let total_rows = (p.colors.len() as i32 + per_row - 1) / per_row;
                 let vis_rows = grid_h / cell;
@@ -305,13 +363,7 @@ fn main() {
             if matches!(ev, Event::Push) && app::event_button() == 1 {
                 let idx = pal_choice.value().max(0) as usize;
                 if let Some(p) = palettes.borrow().get(idx) {
-                    let (cell, per_row) = (19, (f.w() / 19).max(1));
-                    let (cx, cy) = (
-                        (app::event_x() - f.x()) / cell,
-                        (app::event_y() - f.y()) / cell,
-                    );
-                    let i = ((cy + scroll.get()) * per_row + cx) as usize;
-                    if cx < per_row && i < p.colors.len() {
+                    if let Some(i) = swatch_index(f, scroll.get(), p.colors.len()) {
                         let c = p.colors[i];
                         brush_color.set(c);
                         color_box.set_color(Color::from_rgb(c[0], c[1], c[2]));
@@ -333,16 +385,8 @@ fn main() {
             }
             if app::is_event_shift() {
                 p.colors.clear();
-            } else {
-                let (cell, per_row) = (19, (f.w() / 19).max(1));
-                let (cx, cy) = (
-                    (app::event_x() - f.x()) / cell,
-                    (app::event_y() - f.y()) / cell,
-                );
-                let i = ((cy + scroll.get()) * per_row + cx) as usize;
-                if cx < per_row && i < p.colors.len() {
-                    p.colors.remove(i);
-                }
+            } else if let Some(i) = swatch_index(f, scroll.get(), p.colors.len()) {
+                p.colors.remove(i);
             }
             save_palette(p);
             f.redraw();
@@ -394,7 +438,7 @@ fn main() {
     reload_btn.set_tooltip("Re-scan the palettes folder and add any new .hex files");
     dither_choice.set_tooltip("Bayer = regular pattern, Floyd-Steinberg = scattered error diffusion. Applied when you click Map to palette");
     dither_spinner.set_tooltip("How strong the dither pattern is, in percent (0 = off)");
-    brush_btn.set_tooltip("Brush (B): paint true pixels on the snapped sprite with the selected color (click a swatch to choose). Do touch-ups last: Remove BG and Crop redo the snap");
+    brush_btn.set_tooltip("Brush (B): paint true pixels on the snapped sprite with the selected color (click a swatch to choose). Do touch-ups last: Remove BG redoes the snap");
     erase_btn.set_tooltip("Erase (E): erase pixels to transparent on the snapped sprite");
     color_box.set_tooltip("Current brush color. Click a palette swatch to change it");
 
@@ -431,14 +475,6 @@ fn main() {
         });
     }
 
-    {
-        let pick = pick.clone();
-        pick_btn.set_callback(move |b| {
-            pick.set(!pick.get());
-            b.set_label(if pick.get() { "Picking" } else { "Pick" });
-        });
-    }
-
     let view = View {
         frame: frame.clone(),
         info,
@@ -456,58 +492,48 @@ fn main() {
         tool: tool.clone(),
     };
 
-    //brush callback
+    // Pick (eyedropper): turning it on ends crop mode, since it would swallow the crop handles
     {
-        let (tool, pick, mut erase_btn, mut pick_btn, mut view) = (
-            tool.clone(),
-            pick.clone(),
-            erase_btn.clone(),
-            pick_btn.clone(),
-            view.clone(),
-        );
-        brush_btn.set_callback(move |b| {
-            let on = tool.get() != 1;
-            tool.set(if on { 1 } else { 0 });
-            b.set_label(if on { "[Brush]" } else { "Brush" });
-            erase_btn.set_label("Erase");
-            pick.set(false);
-            pick_btn.set_label("Pick");
-            view.hover.set(None);
-            view.refresh();
+        let (pick, crop, mut view) = (pick.clone(), crop.clone(), view.clone());
+        pick_btn.set_callback(move |b| {
+            pick.set(!pick.get());
+            b.set_label(if pick.get() { "Picking" } else { "Pick" });
+            if pick.get() && crop.borrow().active {
+                crop.borrow_mut().active = false;
+                view.refresh();
+            }
         });
     }
 
-    //eraser callback
-    {
-        let (tool, pick, mut brush_btn, mut pick_btn, mut view) = (
-            tool.clone(),
-            pick.clone(),
-            brush_btn.clone(),
-            pick_btn.clone(),
-            view.clone(),
-        );
-        erase_btn.set_callback(move |b| {
-            let on = tool.get() != 2;
-            tool.set(if on { 2 } else { 0 });
-            b.set_label(if on { "[Erase]" } else { "Erase" });
-            brush_btn.set_label("Brush");
-            pick.set(false);
-            pick_btn.set_label("Pick");
-            view.hover.set(None);
-            view.refresh();
+    // Brush and eraser buttons
+    for which in [1u8, 2] {
+        let (tool, pick) = (tool.clone(), pick.clone());
+        let (mut brush, mut erase, mut pick_btn) =
+        (brush_btn.clone(), erase_btn.clone(), pick_btn.clone());
+        let mut view = view.clone();
+        let mut btn = if which == 1 { brush_btn.clone() } else { erase_btn.clone() };
+        btn.set_callback(move |_| {
+            pick_tool(which, &tool, &mut brush, &mut erase, &pick, &mut pick_btn, &mut view)
         });
     }
 
     // Open
     {
-        let (source, result, original, history, mut view, crop, recipe, painted) = (
-            source.clone(), result.clone(), original.clone(), history.clone(),
-            view.clone(), crop.clone(), recipe.clone(), painted.clone(),
+        let (source, result, original, history, mut view, crop, recipe, painted, mut spinner) = (
+            source.clone(),
+            result.clone(),
+            original.clone(),
+            history.clone(),
+            view.clone(),
+            crop.clone(),
+            recipe.clone(),
+            painted.clone(),
+            spinner.clone(),
         );
         open_btn.set_callback(move |_| {
             let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                .pick_file()
             else {
                 return; // cancelled
             };
@@ -516,9 +542,15 @@ fn main() {
                     *history.borrow_mut() = History::default();
                     recipe.borrow_mut().clear();
                     let rgba = img.to_rgba8();
+                    // Already true pixels: skip the snap so the palette tools work right away
+                    let perfect = is_pixel_perfect(&rgba);
                     *original.borrow_mut() = Some(rgba.clone());
+                    *result.borrow_mut() = if perfect { Some(rgba.clone()) } else { None };
                     *source.borrow_mut() = Some(rgba);
-                    *result.borrow_mut() = None;
+                    if perfect {
+                        view.snap_block.set(1.0);
+                        spinner.set_value(1.0);
+                    }
                     crop.borrow_mut().active = false;
                     painted.set(false);
                     view.vp.set(FIT);
@@ -532,8 +564,14 @@ fn main() {
     // Snap
     {
         let (source, result, original, history, mut view, spinner, recipe, painted) = (
-            source.clone(), result.clone(), original.clone(), history.clone(), view.clone(), spinner.clone(),
-            recipe.clone(), painted.clone(),
+            source.clone(),
+            result.clone(),
+            original.clone(),
+            history.clone(),
+            view.clone(),
+            spinner.clone(),
+            recipe.clone(),
+            painted.clone(),
         );
         snap_btn.set_callback(move |_| {
             let src = source.borrow().clone();
@@ -550,16 +588,23 @@ fn main() {
                         &result,
                         &recipe,
                         view.snap_block.get(),
-                             was_painted,
+                        was_painted,
                     ),
                 );
-                view.snap_block.set(spinner.value() as f32);
+                let block = spinner.value() as f32;
+                view.snap_block.set(block);
+                let (xs, ys) = cuts(&src, block);
+                let mut out = downscale_with(&src, &xs, &ys);
                 {
                     let mut r = recipe.borrow_mut();
                     r.clear();
-                    r.push(Step::Clean(10.0)); // auto-clean after every snap
+                    r.push(Step::Grid(xs, ys));
+                    if block > 1.0 {
+                        // auto-clean after every snap (true pixels have no noise to clean)
+                        r.push(Step::Clean(10.0));
+                        out = reduce_colors(&out, 10.0);
+                    }
                 }
-                let out = reduce_colors(&downscale(&src, spinner.value() as f32), 10.0);
                 *result.borrow_mut() = Some(out);
                 view.refresh();
             }
@@ -569,14 +614,14 @@ fn main() {
     // Save: the snapped sprite if there is one, otherwise the working image
     {
         let (result, source, scale_spinner) =
-        (result.clone(), source.clone(), scale_spinner.clone());
+            (result.clone(), source.clone(), scale_spinner.clone());
         save_btn.set_callback(move |_| {
             let img = result.borrow().clone().or_else(|| source.borrow().clone());
             if let Some(img) = img {
                 let Some(mut path) = rfd::FileDialog::new()
-                .add_filter("PNG Image", &["png"])
-                .set_file_name("sprite.png")
-                .save_file()
+                    .add_filter("PNG Image", &["png"])
+                    .set_file_name("sprite.png")
+                    .save_file()
                 else {
                     return; // cancelled
                 };
@@ -590,8 +635,8 @@ fn main() {
                     imageops::resize(
                         &img,
                         img.width() * k,
-                                     img.height() * k,
-                                     imageops::FilterType::Nearest,
+                        img.height() * k,
+                        imageops::FilterType::Nearest,
                     )
                 };
                 if let Err(e) = out.save(&path) {
@@ -603,9 +648,26 @@ fn main() {
 
     // Remove BG
     {
-        let (source, original, result, history, mut view, tol_spinner, spinner, recipe, palettes, painted) = (
-            source.clone(), original.clone(), result.clone(), history.clone(), view.clone(),
-            tol_spinner.clone(), spinner.clone(), recipe.clone(), palettes.clone(), painted.clone(),
+        let (
+            source,
+            original,
+            result,
+            history,
+            mut view,
+            tol_spinner,
+            recipe,
+            palettes,
+            painted,
+        ) = (
+            source.clone(),
+            original.clone(),
+            result.clone(),
+            history.clone(),
+            view.clone(),
+            tol_spinner.clone(),
+            recipe.clone(),
+            palettes.clone(),
+            painted.clone(),
         );
         bg_btn.set_callback(move |_| {
             let orig = original.borrow().clone();
@@ -622,18 +684,22 @@ fn main() {
                         &result,
                         &recipe,
                         view.snap_block.get(),
-                             was_painted,
+                        was_painted,
                     ),
                 );
-                view.snap_block.set(spinner.value() as f32);
                 let had_snap = result.borrow().is_some();
                 let cleaned = remove_bg(&orig, tol_spinner.value() as f32);
                 let snapped = if had_snap {
-                    Some(run_recipe(
-                        downscale(&cleaned, spinner.value() as f32),
-                                    &recipe.borrow(),
-                                    &palettes.borrow(),
-                    ))
+                    // Reuse the grid from the last Snap so the sprite size can't shift.
+                    // Only trusted if it still fits the image.
+                    let grid = saved_grid(&recipe.borrow()).filter(|(xs, ys)| {
+                        xs.last() == Some(&cleaned.width()) && ys.last() == Some(&cleaned.height())
+                    });
+                    let cells = match grid {
+                        Some((xs, ys)) => downscale_with(&cleaned, &xs, &ys),
+                            None => downscale(&cleaned, view.snap_block.get()),
+                    };
+                    Some(run_recipe(cells, &recipe.borrow(), &palettes.borrow()))
                 } else {
                     None
                 };
@@ -647,18 +713,36 @@ fn main() {
     // Undo
     {
         let (original, source, result, history, mut view, crop, recipe, mut spinner, painted) = (
-            original.clone(), source.clone(), result.clone(), history.clone(), view.clone(),
-                                                                                                 crop.clone(), recipe.clone(), spinner.clone(), painted.clone(),
+            original.clone(),
+            source.clone(),
+            result.clone(),
+            history.clone(),
+            view.clone(),
+            crop.clone(),
+            recipe.clone(),
+            spinner.clone(),
+            painted.clone(),
         );
         undo_btn.set_callback(move |_| {
             let prev = history.borrow_mut().undo.pop();
             if let Some(prev) = prev {
                 let cur = snapshot(
-                    &original, &source, &result, &recipe, view.snap_block.get(), painted.get(),
+                    &original,
+                    &source,
+                    &result,
+                    &recipe,
+                    view.snap_block.get(),
+                    painted.get(),
                 );
                 history.borrow_mut().redo.push(cur);
                 apply(
-                    prev, &original, &source, &result, &recipe, &view.snap_block, &painted,
+                    prev,
+                    &original,
+                    &source,
+                    &result,
+                    &recipe,
+                    &view.snap_block,
+                    &painted,
                 );
                 spinner.set_value(view.snap_block.get() as f64);
                 crop.borrow_mut().active = false;
@@ -670,18 +754,36 @@ fn main() {
     // Redo
     {
         let (original, source, result, history, mut view, crop, recipe, mut spinner, painted) = (
-            original.clone(), source.clone(), result.clone(), history.clone(), view.clone(),
-                                                                                                 crop.clone(), recipe.clone(), spinner.clone(), painted.clone(),
+            original.clone(),
+            source.clone(),
+            result.clone(),
+            history.clone(),
+            view.clone(),
+            crop.clone(),
+            recipe.clone(),
+            spinner.clone(),
+            painted.clone(),
         );
         redo_btn.set_callback(move |_| {
             let next = history.borrow_mut().redo.pop();
             if let Some(next) = next {
                 let cur = snapshot(
-                    &original, &source, &result, &recipe, view.snap_block.get(), painted.get(),
+                    &original,
+                    &source,
+                    &result,
+                    &recipe,
+                    view.snap_block.get(),
+                    painted.get(),
                 );
                 history.borrow_mut().undo.push(cur);
                 apply(
-                    next, &original, &source, &result, &recipe, &view.snap_block, &painted,
+                    next,
+                    &original,
+                    &source,
+                    &result,
+                    &recipe,
+                    &view.snap_block,
+                    &painted,
                 );
                 spinner.set_value(view.snap_block.get() as f64);
                 crop.borrow_mut().active = false;
@@ -692,24 +794,43 @@ fn main() {
 
     // Reset: back to the freshly opened image, default spinners (undoable)
     {
-        let (original, source, result, history, mut view, crop, recipe, painted) = (
-            original.clone(), source.clone(), result.clone(), history.clone(), view.clone(),
-            crop.clone(), recipe.clone(), painted.clone(),
+        let (original, source, result, history, mut view, crop, recipe, painted, mut spinner) = (
+            original.clone(),
+            source.clone(),
+            result.clone(),
+            history.clone(),
+            view.clone(),
+            crop.clone(),
+            recipe.clone(),
+            painted.clone(),
+            spinner.clone(),
         );
         reset_btn.set_callback(move |_| {
             let orig = original.borrow().clone();
             if let Some(orig) = orig {
                 record(
                     &history,
-                    snapshot(&original, &source, &result, &recipe, view.snap_block.get(), painted.get()),
+                    snapshot(
+                        &original,
+                        &source,
+                        &result,
+                        &recipe,
+                        view.snap_block.get(),
+                        painted.get(),
+                    ),
                 );
+                // A pixel-perfect image has nothing to snap, so it stays unlocked
+                let perfect = is_pixel_perfect(&orig);
+                if perfect {
+                    spinner.set_value(1.0);
+                }
                 apply(
                     State {
                         original: Some(orig.clone()),
-                      source: Some(orig),
-                      result: None,
+                      source: Some(orig.clone()),
+                      result: if perfect { Some(orig) } else { None },
                       recipe: Vec::new(),
-                      block: view.snap_block.get(),
+                      block: if perfect { 1.0 } else { view.snap_block.get() },
                       painted: false,
                     },
                     &original,
@@ -741,57 +862,81 @@ fn main() {
 
     // Crop to sprite
     {
-        let (source, original, result, history, mut view, spinner, recipe, palettes, painted) = (
-            source.clone(), original.clone(), result.clone(), history.clone(), view.clone(),
-            spinner.clone(), recipe.clone(), palettes.clone(), painted.clone(),
+        let (source, original, result, history, mut view, recipe, painted) = (
+            source.clone(),
+                                                                              original.clone(),
+                                                                              result.clone(),
+                                                                              history.clone(),
+                                                                              view.clone(),
+                                                                              recipe.clone(),
+                                                                              painted.clone(),
         );
         crop_btn.set_callback(move |_| {
             let src = source.borrow().clone();
             let orig = original.borrow().clone();
-            if let (Some(src), Some(orig)) = (src, orig) {
-                if let Some((x, y, w, h)) = content_bounds(&src) {
-                    let was_painted = painted.get();
-                    if result.borrow().is_some() && !confirm_discard(&painted) {
-                        return;
-                    }
-                    record(
-                        &history,
-                        snapshot(
-                            &original,
-                            &source,
-                            &result,
-                            &recipe,
-                            view.snap_block.get(),
-                                 was_painted,
-                        ),
-                    );
-                    view.snap_block.set(spinner.value() as f32);
-                    let cropped = imageops::crop_imm(&src, x, y, w, h).to_image();
-                    let orig_cropped = imageops::crop_imm(&orig, x, y, w, h).to_image();
-                    let snapped = if result.borrow().is_some() {
-                        Some(run_recipe(
-                            downscale(&cropped, spinner.value() as f32),
-                                        &recipe.borrow(),
-                                        &palettes.borrow(),
-                        ))
-                    } else {
-                        None
-                    };
-                    *original.borrow_mut() = Some(orig_cropped);
-                    *source.borrow_mut() = Some(cropped);
-                    *result.borrow_mut() = snapped;
-                    view.refresh();
-                } else {
-                    dialog::alert_default("Nothing to crop. Run Remove BG first.");
+            let res = result.borrow().clone();
+            let (Some(src), Some(orig)) = (src, orig) else {
+                return;
+            };
+            // Snapped: trim the sprite's own empty edges. Not snapped: trim the source's.
+            let Some((x, y, w, h)) = content_bounds(res.as_ref().unwrap_or(&src)) else {
+                dialog::alert_default("Nothing to crop. Run Remove BG first.");
+                return;
+            };
+
+            // Snapped: the box is in cells, so cut the source along the saved grid
+            let (sx, sy, sw, sh, cropped) = match &res {
+                Some(r) => {
+                    let (xs, ys) = grid_for(&src, r, &recipe.borrow(), view.snap_block.get());
+                    let bx = ((x + w) as usize).min(xs.len() - 1);
+                    let by = ((y + h) as usize).min(ys.len() - 1);
+                    let ax = (x as usize).min(bx - 1);
+                    let ay = (y as usize).min(by - 1);
+                    let part = imageops::crop_imm(
+                        r,
+                        ax as u32,
+                        ay as u32,
+                        (bx - ax) as u32,
+                                                  (by - ay) as u32,
+                    )
+                    .to_image();
+                    let grid = (slice_cuts(&xs, ax, bx), slice_cuts(&ys, ay, by));
+                    (xs[ax], ys[ay], xs[bx] - xs[ax], ys[by] - ys[ay], Some((part, grid)))
                 }
+                None => (x, y, w, h, None),
+            };
+
+            record(
+                &history,
+                snapshot(
+                    &original,
+                    &source,
+                    &result,
+                    &recipe,
+                    view.snap_block.get(),
+                         painted.get(),
+                ),
+            );
+            *original.borrow_mut() = Some(imageops::crop_imm(&orig, sx, sy, sw, sh).to_image());
+            *source.borrow_mut() = Some(imageops::crop_imm(&src, sx, sy, sw, sh).to_image());
+            if let Some((part, (nx, ny))) = cropped {
+                *result.borrow_mut() = Some(part);
+                set_grid(&mut recipe.borrow_mut(), nx, ny);
             }
+            view.refresh();
         });
     }
 
     // Drag crop: toggle crop mode
     {
-        let (source, result, crop, mut view) =
-            (source.clone(), result.clone(), crop.clone(), view.clone());
+        let (source, result, crop, mut view, pick, mut pick_btn) = (
+            source.clone(),
+            result.clone(),
+            crop.clone(),
+            view.clone(),
+            pick.clone(),
+            pick_btn.clone(),
+        );
         dragcrop_btn.set_callback(move |_| {
             let on_result = result.borrow().is_some();
             let img = result.borrow().clone().or_else(|| source.borrow().clone());
@@ -802,7 +947,7 @@ fn main() {
                     c.drag = None;
                     if c.active {
                         let (x, y, w, h) =
-                            content_bounds(&img).unwrap_or((0, 0, img.width(), img.height()));
+                        content_bounds(&img).unwrap_or((0, 0, img.width(), img.height()));
                         c.rect = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
                         c.anchor = if on_result {
                             (0.0, 0.0)
@@ -810,6 +955,13 @@ fn main() {
                             (x as f32, y as f32)
                         };
                     }
+                } // <- the borrow on `crop` ends here
+
+                // Now it's safe to look at `crop` again
+                if crop.borrow().active {
+                    // the eyedropper would swallow the crop handles
+                    pick.set(false);
+                    pick_btn.set_label("Pick");
                 }
                 view.refresh();
             }
@@ -818,9 +970,15 @@ fn main() {
 
     // Apply crop
     {
-        let (source, original, result, history, crop, mut view, recipe, palettes, painted) = (
-            source.clone(), original.clone(), result.clone(), history.clone(), crop.clone(),
-            view.clone(), recipe.clone(), palettes.clone(), painted.clone(),
+        let (source, original, result, history, crop, mut view, recipe, painted) = (
+            source.clone(),
+            original.clone(),
+            result.clone(),
+            history.clone(),
+            crop.clone(),
+            view.clone(),
+            recipe.clone(),
+            painted.clone(),
         );
         apply_btn.set_callback(move |_| {
             if !crop.borrow().active {
@@ -828,58 +986,61 @@ fn main() {
             }
             let src = source.borrow().clone();
             let orig = original.borrow().clone();
-            let snapped = result.borrow().is_some();
-            if let (Some(src), Some(orig)) = (src, orig) {
-                let (x0, y0, x1, y1) = crop.borrow().rect;
-                // source-pixel region: real cut positions if snapped, plain pixels if not
-                let (sx, sy, sw, sh) = if snapped {
-                    let (xs, ys) = cuts(&src, view.snap_block.get());
-                    let at =
-                        |v: &Vec<u32>, p: f32| v[(p.round().max(0.0) as usize).min(v.len() - 1)];
-                    let a = at(&xs, x0).min(src.width() - 1);
-                    let b = at(&xs, x1).max(a + 1).min(src.width());
-                    let c = at(&ys, y0).min(src.height() - 1);
-                    let d = at(&ys, y1).max(c + 1).min(src.height());
-                    (a, c, b - a, d - c)
-                } else {
-                    let sx = (x0.round().max(0.0) as u32).min(src.width() - 1);
-                    let sy = (y0.round().max(0.0) as u32).min(src.height() - 1);
-                    let sw = ((x1 - x0).round().max(1.0) as u32).min(src.width() - sx);
-                    let sh = ((y1 - y0).round().max(1.0) as u32).min(src.height() - sy);
-                    (sx, sy, sw, sh)
-                };
-                let was_painted = painted.get();
-                if snapped && !confirm_discard(&painted) {
-                    return;
+            let res = result.borrow().clone();
+            let (Some(src), Some(orig)) = (src, orig) else {
+                return;
+            };
+
+            // Round the edges first, then subtract, so the size can't drift
+            let (x0, y0, x1, y1) = crop.borrow().rect;
+            let x0 = x0.round().max(0.0) as u32;
+            let y0 = y0.round().max(0.0) as u32;
+            let x1 = (x1.round().max(0.0) as u32).max(x0 + 1);
+            let y1 = (y1.round().max(0.0) as u32).max(y0 + 1);
+
+            // Snapped: the box is in cells, so cut the source along the saved grid.
+            // Not snapped: the box is already in source pixels.
+            let (x0, y0, x1, y1, sx, sy, sw, sh, new_grid) = match &res {
+                Some(r) => {
+                    let (xs, ys) = grid_for(&src, r, &recipe.borrow(), view.snap_block.get());
+                    let cw = ((xs.len() - 1) as u32).min(r.width());
+                    let ch = ((ys.len() - 1) as u32).min(r.height());
+                    let (x1, y1) = (x1.min(cw), y1.min(ch));
+                    let (x0, y0) = (x0.min(x1 - 1), y0.min(y1 - 1));
+                    let (a, b) = (xs[x0 as usize], xs[x1 as usize]);
+                    let (c, d) = (ys[y0 as usize], ys[y1 as usize]);
+                    let grid = (
+                        slice_cuts(&xs, x0 as usize, x1 as usize),
+                                slice_cuts(&ys, y0 as usize, y1 as usize),
+                    );
+                    (x0, y0, x1, y1, a, c, b - a, d - c, Some(grid))
                 }
-                record(
-                    &history,
-                    snapshot(
-                        &original,
-                        &source,
-                        &result,
-                        &recipe,
-                        view.snap_block.get(),
-                        was_painted,
-                    ),
-                );
-                let cropped = imageops::crop_imm(&src, sx, sy, sw, sh).to_image();
-                let orig_cropped = imageops::crop_imm(&orig, sx, sy, sw, sh).to_image();
-                let new_result = if snapped {
-                    Some(run_recipe(
-                        downscale(&cropped, view.snap_block.get()),
-                        &recipe.borrow(),
-                        &palettes.borrow(),
-                    ))
-                } else {
-                    None
-                };
-                *original.borrow_mut() = Some(orig_cropped);
-                *source.borrow_mut() = Some(cropped);
-                *result.borrow_mut() = new_result;
-                crop.borrow_mut().active = false;
-                view.refresh();
+                None => (x0, y0, x1, y1, x0, y0, x1 - x0, y1 - y0, None),
+            };
+
+            record(
+                &history,
+                snapshot(
+                    &original,
+                    &source,
+                    &result,
+                    &recipe,
+                    view.snap_block.get(),
+                         painted.get(),
+                ),
+            );
+
+            // Crop the sprite itself: what's in the box is what you get
+            let new_result =
+            res.map(|r| imageops::crop_imm(&r, x0, y0, x1 - x0, y1 - y0).to_image());
+            *original.borrow_mut() = Some(imageops::crop_imm(&orig, sx, sy, sw, sh).to_image());
+            *source.borrow_mut() = Some(imageops::crop_imm(&src, sx, sy, sw, sh).to_image());
+            *result.borrow_mut() = new_result;
+            if let Some((nx, ny)) = new_grid {
+                set_grid(&mut recipe.borrow_mut(), nx, ny);
             }
+            crop.borrow_mut().active = false;
+            view.refresh();
         });
     }
 
@@ -939,7 +1100,7 @@ fn main() {
                     )
                 };
                 view.vp.set(Zoom { z, cx, cy });
-                view.refresh();
+                view.redraw();
                 return true;
             }
 
@@ -960,7 +1121,7 @@ fn main() {
                         cy: (v.cy - (my - ly) as f32 / (scale * ih_u as f32)).clamp(0.0, 1.0),
                     });
                     pan_last = Some((mx, my));
-                    view.refresh();
+                    view.redraw();
                     return true;
                 }
                 Event::Released if pan_last.is_some() => {
@@ -985,12 +1146,12 @@ fn main() {
                     };
                     if view.hover.get() != h {
                         view.hover.set(h);
-                        view.refresh();
+                        view.redraw();
                     }
                 }
                 if matches!(ev, Event::Leave) {
                     view.hover.set(None);
-                    view.refresh();
+                    view.redraw();
                 }
             }
 
@@ -1018,6 +1179,7 @@ fn main() {
                 if matches!(ev, Event::Released) && painting {
                     painting = false;
                     last = None;
+                    view.refresh();
                     return true;
                 }
                 if down || drag {
@@ -1025,7 +1187,14 @@ fn main() {
                         // one undo step per stroke
                         record(
                             &history,
-                            snapshot(&original, &source, &result, &recipe, view.snap_block.get(), painted.get()),
+                            snapshot(
+                                &original,
+                                &source,
+                                &result,
+                                &recipe,
+                                view.snap_block.get(),
+                                painted.get(),
+                            ),
                         );
                         painting = true;
                         painted.set(true);
@@ -1198,8 +1367,14 @@ fn main() {
     // Clean palette
     {
         let (original, source, result, history, mut view, merge_spinner, recipe, painted) = (
-            original.clone(), source.clone(), result.clone(), history.clone(), view.clone(),
-                                                                                             merge_spinner.clone(), recipe.clone(), painted.clone(),
+            original.clone(),
+            source.clone(),
+            result.clone(),
+            history.clone(),
+            view.clone(),
+            merge_spinner.clone(),
+            recipe.clone(),
+            painted.clone(),
         );
         clean_btn.set_callback(move |_| {
             let res = result.borrow().clone();
@@ -1207,12 +1382,19 @@ fn main() {
                 Some(res) => {
                     record(
                         &history,
-                        snapshot(&original, &source, &result, &recipe, view.snap_block.get(), painted.get()),
+                        snapshot(
+                            &original,
+                            &source,
+                            &result,
+                            &recipe,
+                            view.snap_block.get(),
+                            painted.get(),
+                        ),
                     );
                     *result.borrow_mut() = Some(reduce_colors(&res, merge_spinner.value() as f32));
                     recipe
-                    .borrow_mut()
-                    .push(Step::Clean(merge_spinner.value() as f32));
+                        .borrow_mut()
+                        .push(Step::Clean(merge_spinner.value() as f32));
                     view.refresh();
                 }
                 None => dialog::alert_default("Snap first, then clean the sprite."),
@@ -1229,7 +1411,10 @@ fn main() {
     // Fit Merge to target color count
     {
         let (result, mut merge_spinner, target_spinner, mut view) = (
-            result.clone(), merge_spinner.clone(), target_spinner.clone(), view.clone(),
+            result.clone(),
+            merge_spinner.clone(),
+            target_spinner.clone(),
+            view.clone(),
         );
         fitmerge_btn.set_callback(move |_| {
             let res = result.borrow().clone();
@@ -1249,8 +1434,15 @@ fn main() {
     // Map to palette
     {
         let (original, source, result, history, mut view, pal_choice, palettes, recipe, painted) = (
-            original.clone(), source.clone(), result.clone(), history.clone(), view.clone(),
-                                                                                                    pal_choice.clone(), palettes.clone(), recipe.clone(), painted.clone(),
+            original.clone(),
+            source.clone(),
+            result.clone(),
+            history.clone(),
+            view.clone(),
+            pal_choice.clone(),
+            palettes.clone(),
+            recipe.clone(),
+            painted.clone(),
         );
         map_btn.set_callback(move |_| {
             let res = result.borrow().clone();
@@ -1260,7 +1452,14 @@ fn main() {
                     if let Some(p) = pals.get(pal_choice.value().max(0) as usize) {
                         record(
                             &history,
-                            snapshot(&original, &source, &result, &recipe, view.snap_block.get(), painted.get()),
+                            snapshot(
+                                &original,
+                                &source,
+                                &result,
+                                &recipe,
+                                view.snap_block.get(),
+                                painted.get(),
+                            ),
                         );
                         let mode = dither_choice.value().max(0) as u8;
                         let dither = if mode > 0 {
@@ -1272,14 +1471,14 @@ fn main() {
                             &res,
                             p,
                             hue_spinner.value() as f32,
-                                                                   dither,
-                                                                   mode,
+                            dither,
+                            mode,
                         ));
                         recipe.borrow_mut().push(Step::Map(
                             p.name.clone(),
-                                                           hue_spinner.value() as f32,
-                                                           dither,
-                                                           mode,
+                            hue_spinner.value() as f32,
+                            dither,
+                            mode,
                         ));
                         view.refresh();
                     }
@@ -1292,7 +1491,10 @@ fn main() {
     // Fetch palette from Lospec (appends)
     {
         let (palettes, mut pal_choice, slug_input, mut swatch) = (
-            palettes.clone(), pal_choice.clone(), slug_input.clone(), swatch.clone(),
+            palettes.clone(),
+            pal_choice.clone(),
+            slug_input.clone(),
+            swatch.clone(),
         );
         fetch_btn.set_callback(move |b| {
             b.set_label("Fetching...");
@@ -1314,11 +1516,11 @@ fn main() {
     // Load a .hex file (appends)
     {
         let (palettes, mut pal_choice, mut swatch) =
-        (palettes.clone(), pal_choice.clone(), swatch.clone());
+            (palettes.clone(), pal_choice.clone(), swatch.clone());
         hex_btn.set_callback(move |_| {
             let Some(path) = rfd::FileDialog::new()
-            .add_filter("Palettes", &["hex"])
-            .pick_file()
+                .add_filter("Palettes", &["hex"])
+                .pick_file()
             else {
                 return; // cancelled
             };
@@ -1329,9 +1531,9 @@ fn main() {
                         dialog::alert_default("No colors found in that file.");
                     } else {
                         let name = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "custom".into());
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "custom".into());
                         add_palette(&palettes, &mut pal_choice, Palette { name, colors });
                         swatch.redraw();
                     }
@@ -1362,7 +1564,7 @@ fn main() {
             };
             let n = fresh.len();
             for p in fresh {
-                pal_choice.add_choice(&p.name.replace('/', "-"));
+                pal_choice.add_choice(&clean_name(&p.name));
                 palettes.borrow_mut().push(p);
             }
             swatch.redraw();
@@ -1372,9 +1574,26 @@ fn main() {
 
     // Smooth stray pixels
     {
-        let (original, source, result, history, mut view, stray_spinner, protect_spinner, recipe, painted) = (
-            original.clone(), source.clone(), result.clone(), history.clone(), view.clone(),
-                                                                                                              stray_spinner.clone(), protect_spinner.clone(), recipe.clone(), painted.clone(),
+        let (
+            original,
+            source,
+            result,
+            history,
+            mut view,
+            stray_spinner,
+            protect_spinner,
+            recipe,
+            painted,
+        ) = (
+            original.clone(),
+            source.clone(),
+            result.clone(),
+            history.clone(),
+            view.clone(),
+            stray_spinner.clone(),
+            protect_spinner.clone(),
+            recipe.clone(),
+            painted.clone(),
         );
         smooth_btn.set_callback(move |_| {
             let res = result.borrow().clone();
@@ -1382,16 +1601,23 @@ fn main() {
                 Some(res) => {
                     record(
                         &history,
-                        snapshot(&original, &source, &result, &recipe, view.snap_block.get(), painted.get()),
+                        snapshot(
+                            &original,
+                            &source,
+                            &result,
+                            &recipe,
+                            view.snap_block.get(),
+                            painted.get(),
+                        ),
                     );
                     *result.borrow_mut() = Some(smooth_strays(
                         &res,
                         stray_spinner.value() as usize,
-                                                              protect_spinner.value() as f32,
+                        protect_spinner.value() as f32,
                     ));
                     recipe.borrow_mut().push(Step::Smooth(
                         stray_spinner.value() as usize,
-                                                          protect_spinner.value() as f32,
+                        protect_spinner.value() as f32,
                     ));
                     view.refresh();
                 }

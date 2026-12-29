@@ -92,8 +92,29 @@ pub type CropSlot = Rc<RefCell<Crop>>;
 
 #[derive(Clone)]
 pub enum Step {
+    Grid(Vec<u32>, Vec<u32>), // cell borders the snap used (x, y); not a pixel step
     Clean(f32),
     Map(String, f32, f32, u8),
     Smooth(usize, f32),
 }
+
 pub type Recipe = Rc<RefCell<Vec<Step>>>;
+
+// The cell borders saved by the last Snap, if any.
+pub fn saved_grid(recipe: &[Step]) -> Option<(Vec<u32>, Vec<u32>)> {
+    recipe.iter().find_map(|s| match s {
+        Step::Grid(xs, ys) => Some((xs.clone(), ys.clone())),
+                           _ => None,
+    })
+}
+
+// Cell borders for cells a..b only, shifted so the first one is 0.
+pub fn slice_cuts(cuts: &[u32], a: usize, b: usize) -> Vec<u32> {
+    cuts[a..=b].iter().map(|c| c - cuts[a]).collect()
+}
+
+// Replace the saved grid in the recipe, keeping the other steps.
+pub fn set_grid(recipe: &mut Vec<Step>, xs: Vec<u32>, ys: Vec<u32>) {
+    recipe.retain(|s| !matches!(s, Step::Grid(..)));
+    recipe.insert(0, Step::Grid(xs, ys));
+}

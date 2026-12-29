@@ -73,6 +73,23 @@ fn bayer(x: u32, y: u32, size: u32) -> f32 {
     (v as f32 + 0.5) / (size * size) as f32 - 0.5
 }
 
+// Index of the palette color closest to `lab`. `hue` weights color (a, b) against lightness.
+fn nearest(pal_lab: &[[f32; 3]], lab: &[f32; 3], hue: f32) -> usize {
+    let mut best = 0;
+    let mut best_d = f32::MAX;
+    for (i, q) in pal_lab.iter().enumerate() {
+        let dl = q[0] - lab[0];
+        let da = q[1] - lab[1];
+        let db = q[2] - lab[2];
+        let d = dl * dl + hue * (da * da + db * db);
+        if d < best_d {
+            best_d = d;
+            best = i;
+        }
+    }
+    best
+}
+
 // Floyd-Steinberg error diffusion in Oklab. Each pixel's leftover error
 // (wanted color minus chosen color) is spread onto its unvisited neighbors.
 fn diffuse(
@@ -101,18 +118,7 @@ fn diffuse(
                 base[2] + err[i][2],
             ];
 
-            let mut best = 0;
-            let mut best_d = f32::MAX;
-            for (n, q) in pal_lab.iter().enumerate() {
-                let dl = q[0] - want[0];
-                let da = q[1] - want[1];
-                let db = q[2] - want[2];
-                let d = dl * dl + hue * (da * da + db * db);
-                if d < best_d {
-                    best_d = d;
-                    best = n;
-                }
-            }
+             let best = nearest(pal_lab, &want, hue);
 
             let c = pal.colors[best];
             out.put_pixel(x, y, Rgba([c[0], c[1], c[2], p[3]]));
@@ -177,21 +183,7 @@ pub fn map_to_palette(
         if mode > 0 {
             lab[0] += bayer(x, y, size) * dither * 0.5; // nudge lightness before matching
         }
-        let dist = |q: &[f32; 3]| {
-            let dl = q[0] - lab[0];
-            let da = q[1] - lab[1];
-            let db = q[2] - lab[2];
-            dl * dl + hue * (da * da + db * db) // hue = how much color counts vs lightness
-        };
-        let mut best = 0;
-        let mut best_d = f32::MAX;
-        for (i, q) in pal_lab.iter().enumerate() {
-            let d = dist(q);
-            if d < best_d {
-                best_d = d;
-                best = i;
-            }
-        }
+        let best = nearest(&pal_lab, &lab, hue);
         let c = pal.colors[best];
         p[0] = c[0];
         p[1] = c[1];
@@ -237,6 +229,7 @@ pub fn run_recipe(img: RgbaImage, steps: &[Step], pals: &[Palette]) -> RgbaImage
     let mut img = img;
     for s in steps {
         img = match s {
+            Step::Grid(..) => img,
             Step::Clean(t) => reduce_colors(&img, *t),
             Step::Map(name, hw, dither, mode) => match pals.iter().find(|p| &p.name == name) {
                 Some(p) => map_to_palette(&img, p, *hw, *dither, *mode),
@@ -309,9 +302,9 @@ pub fn load_saved() -> Vec<Palette> {
             let colors = parse_hex(&text);
             if !colors.is_empty() {
                 let name = f
-                .file_stem()
-                .map(|s| clean_name(&s.to_string_lossy()))
-                .unwrap_or_else(|| "saved".into());
+                    .file_stem()
+                    .map(|s| clean_name(&s.to_string_lossy()))
+                    .unwrap_or_else(|| "saved".into());
                 out.push(Palette { name, colors });
             }
         }
